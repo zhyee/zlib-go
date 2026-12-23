@@ -1,0 +1,39 @@
+{
+  "go": "go version go1.26.4 darwin/arm64",
+  "cc": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+  "platform": "macOS-27.3-arm64-arm-64bit-Mach-O",
+  "python": "3.13.2",
+  "zlib": "1.4",
+  "flags": "-O3",
+  "rounds": 5,
+  "target_ms": 120,
+  "levels": [
+    1,
+    6,
+    9
+  ],
+  "data": {
+    "logs4k": [
+      4096,
+      "b14976ce3fda0a7a5ea6d2c6ec7983f2bbcd5bccee4444ad5c9963cfb8ac3824"
+    ],
+    "logs1m": [
+      1048576,
+      "4e156cf16f00af1921eb9d3d919451bbcc8d902198743517213710ab150a1469"
+    ],
+    "sources": [
+      346763,
+      "3063d186d850b120d4aeb9e13da5225f11e652f1585df465a7da97677884f8b4"
+    ],
+    "random1m": [
+      1048576,
+      "9de8fa9d883da0757bf5204626cb0c3dd59c5918dd57c160cd7501b4ca1840d1"
+    ]
+  },
+  "workers_sha256": {
+    "local": "448a6967000e8b16eb07cb89fb56d0127d639917f33be25a6434b0f8ef08d7bf",
+    "stdlib": "448a6967000e8b16eb07cb89fb56d0127d639917f33be25a6434b0f8ef08d7bf",
+    "c": "d8c62f5f57563be7b1c0ddbb3b57c75fefdde3c1cece3695228484364ea1f575",
+    "before": "035e21c050c9a29a5b9cb1682cb95f1b491907ff8357607a5b6a1fed4bf98c44"
+  }
+}

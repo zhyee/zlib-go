@@ -1,0 +1,5 @@
+# Python's csv.writer emits CRLF records on every platform.
+bench/results/**/*.csv text eol=crlf
+
+# Unified diffs prefix context lines, including empty lines, with a space.
+bench/results/**/*.patch whitespace=-blank-at-eol,-space-before-tab

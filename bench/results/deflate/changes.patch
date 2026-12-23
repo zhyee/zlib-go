@@ -1,0 +1,374 @@
+--- a/deflate.go
++++ b/deflate.go
+@@ -1,6 +1,11 @@
+ // Go adaptation of zlib 1.4, deflate.c. See LICENSE.
+ 
+ package zlib
++
++import (
++	"encoding/binary"
++	"math/bits"
++)
+ 
+ const (
+ 	minMatch     = 3
+@@ -18,9 +23,11 @@
+ }
+ 
+ type deflater struct {
+-	window           []byte // history followed by lookahead, twice the window size
+-	head, prev       []uint16
++	window           []byte   // history followed by lookahead, twice the window size
++	head             []uint16 // position of the latest string per hash
++	prev             []uint16 // previous position in the hash chain
+ 	shift            uint
++	config           tuning
+ 	pos, end, start  int  // scan position, end of input, start of current block
+ 	insertFrom       int  // unfinished dictionary or flush boundary
+ 	pending          bool // the slow path defers a literal or match by one position
+@@ -32,6 +39,7 @@
+ 
+ func (d *deflater) init(o WriterOptions) {
+ 	d.level, d.strategy = o.Level, o.Strategy
++	d.config = levels[o.Level]
+ 	if d.level == 0 {
+ 		d.window = make([]byte, 65535)
+ 		return
+@@ -66,19 +74,38 @@
+ 	if len(d.head) == 0 {
+ 		return
+ 	}
+-	for d.insertFrom < d.pos && d.insertFrom+minMatch <= d.end {
+-		d.insert(d.insertFrom)
+-		d.insertFrom++
++	if stop := min(d.pos, d.end-minMatch+1); d.insertFrom < stop {
++		d.insertRange(d.insertFrom, stop)
++		d.insertFrom = stop
+ 	}
+ }
+ 
+ func (d *deflater) insert(pos int) int {
+ 	p := d.window[pos : pos+3]
+-	h := ((int(p[0])<<d.shift^int(p[1]))<<d.shift ^ int(p[2])) & (len(d.head) - 1)
++	shift := d.shift & 7
++	h := (int(p[0])<<(2*shift) ^ int(p[1])<<shift ^ int(p[2])) & (len(d.head) - 1)
+ 	old := d.head[h]
+ 	d.prev[pos&(len(d.prev)-1)] = old
+ 	d.head[h] = uint16(pos)
+ 	return int(old)
++}
++
++// insertRange advances zlib's rolling hash across a matched run. Three
++// shifts remove the preceding string, so each step needs only one new byte.
++func (d *deflater) insertRange(start, stop int) {
++	if start >= stop {
++		return
++	}
++	head, prev := d.head, d.prev
++	shift := d.shift & 7
++	p := d.window[start : stop+2]
++	h := int(p[0])<<shift ^ int(p[1])
++	for i, v := range p[2:] {
++		h = (h<<shift ^ int(v)) & (len(head) - 1)
++		pos := start + i
++		prev[pos&(len(prev)-1)] = head[h]
++		head[h] = uint16(pos)
++	}
+ }
+ 
+ func (d *deflater) slide() {
+@@ -95,41 +122,92 @@
+ 	}
+ }
+ 
+-// longest searches the most recent candidates first, rejecting ties.
+-// Window index zero is reserved as the end-of-chain sentinel.
+-func (d *deflater) longest(candidate, best int) (int, int) {
+-	t := levels[d.level]
+-	limit := max(0, d.pos-(len(d.prev)-minLookahead))
+-	end := min(d.end-d.pos, maxMatch)
+-	if candidate == 0 || candidate < limit || best >= end {
++// matchLength returns the common prefix length within the actual lookahead.
++// Little endian places the earliest differing byte in the low bits, including
++// on big-endian machines. Do not read beyond the last complete word.
++func matchLength(scan, match []byte) int {
++	n := 0
++	for n+8 <= len(scan) {
++		diff := binary.LittleEndian.Uint64(scan[n:]) ^ binary.LittleEndian.Uint64(match[n:])
++		if diff != 0 {
++			return n + bits.TrailingZeros64(diff)/8
++		}
++		n += 8
++	}
++	for n < len(scan) && scan[n] == match[n] {
++		n++
++	}
++	return n
++}
++
++// searchable filters empty buckets and expired heads before entering longest.
++func (d *deflater) searchable(pos, candidate int) bool {
++	return candidate != 0 && pos-candidate <= len(d.prev)-minLookahead
++}
++
++// longest searches newest first and retains the closer match on ties.
++// zlib permits the maximum distance at the head only, not later in the chain.
++func (d *deflater) longest(pos, candidate, best int) (int, int) {
++	prev := d.prev
++	limit := max(0, pos-(len(prev)-minLookahead))
++	end := min(d.end-pos, maxMatch)
++	if best >= end {
+ 		return 2, 0
+ 	}
++	t := d.config
+ 	chain := t.chain
+ 	if best >= t.good {
+ 		chain >>= 2
+ 	}
+ 	nice := min(t.nice, end)
+ 	distance := 0
+-	scan := d.window[d.pos : d.pos+end]
++	window := d.window[:pos+end]
++	scan := window[pos:]
++	mask := len(prev) - 1
++	// A common hash and equal first two bytes imply an equal third byte:
++	// all eight bits of the last byte enter the hash. Skip collisions
++	// before looking for improvements, charging them to the same budget.
++	if best == minMatch-1 {
++		first := binary.LittleEndian.Uint16(scan)
++		for binary.LittleEndian.Uint16(window[candidate:]) != first {
++			candidate = int(prev[candidate&mask])
++			chain--
++			if candidate <= limit || chain == 0 {
++				return 2, 0
++			}
++		}
++		best = matchLength(scan, window[candidate:])
++		distance = pos - candidate
++		if best >= nice || chain == 1 {
++			return best, distance
++		}
++		candidate = int(prev[candidate&mask])
++		if candidate <= limit {
++			return best, distance
++		}
++		chain--
++	}
++	// Now best is at least three. Filter on four bytes ending at the
++	// first position that would improve the match.
++	probe := binary.LittleEndian.Uint32(scan[best-3:])
+ 	for {
+-		match := d.window[candidate : candidate+end]
+-		if match[best] == scan[best] && match[0] == scan[0] && match[1] == scan[1] {
+-			n := 2
+-			for n < end && match[n] == scan[n] {
+-				n++
+-			}
++		// Read the next link before touching the candidate bytes.
++		next := int(prev[candidate&mask])
++		if binary.LittleEndian.Uint32(window[candidate+best-3:]) == probe {
++			n := matchLength(scan, window[candidate:])
+ 			if n > best {
+-				best, distance = n, d.pos-candidate
++				best, distance = n, pos-candidate
+ 				if n >= nice {
+-					break
++					return best, distance
+ 				}
+-			}
+-		}
+-		candidate = int(d.prev[candidate&(len(d.prev)-1)])
++				probe = binary.LittleEndian.Uint32(scan[best-3:])
++			}
++		}
+ 		chain--
+-		if candidate <= limit || chain == 0 {
++		if next <= limit || chain == 0 {
+ 			break
+ 		}
++		candidate = next
+ 	}
+ 	if distance == 0 {
+ 		return 2, 0
+@@ -137,52 +215,63 @@
+ 	return best, distance
+ }
+ 
+-func (d *deflater) fast() {
+-	if d.end-d.pos >= minMatch {
+-		length, distance := d.longest(d.insert(d.pos), 2)
+-		if length >= minMatch {
+-			d.block.match(length, distance)
+-			if length <= levels[d.level].lazy && d.end-d.pos-length >= minMatch {
+-				for i := 1; i < length; i++ {
+-					d.insert(d.pos + i)
++// Scan a batch until the window needs refilling or a block fills. Keep
++// the scan position local across literals instead of dispatching per byte.
++func (d *deflater) fast(until int) {
++	pos := d.pos
++	for pos < until && len(d.block.tokens) < cap(d.block.tokens) {
++		if d.end-pos >= minMatch {
++			if candidate := d.insert(pos); d.searchable(pos, candidate) {
++				length, distance := d.longest(pos, candidate, 2)
++				if length >= minMatch {
++					d.block.match(length, distance)
++					if length <= d.config.lazy && d.end-pos-length >= minMatch {
++						d.insertRange(pos+1, pos+length)
++					}
++					pos += length
++					continue
+ 				}
+ 			}
+-			d.pos += length
+-			return
+-		}
+-	}
+-	d.block.literal(d.window[d.pos])
+-	d.pos++
+-}
+-
+-func (d *deflater) slow() {
+-	prev, dist := d.length, d.distance
+-	d.length, d.distance = 2, 0
+-	if d.end-d.pos >= minMatch {
+-		candidate := d.insert(d.pos)
+-		if prev < levels[d.level].lazy {
+-			d.length, d.distance = d.longest(candidate, prev)
+-			if d.length <= 5 && d.strategy == Filtered || d.length == 3 && d.distance > 4096 {
+-				d.length = 2
+-			}
+-		}
+-	}
+-	if prev >= minMatch && d.length <= prev {
+-		d.block.match(prev, dist)
+-		stop := d.pos - 1 + prev
+-		for i := d.pos + 1; i < stop && i+minMatch <= d.end; i++ {
+-			d.insert(i)
+-		}
+-		d.pos = stop
+-		d.length = 2
+-		d.pending = false
+-		return
+-	}
+-	if d.pending {
+-		d.block.literal(d.window[d.pos-1])
+-	}
+-	d.pending = true
+-	d.pos++
++		}
++		d.block.literal(d.window[pos])
++		pos++
++	}
++	d.pos = pos
++}
++
++// At levels 4-9 a match is deferred until we know whether the next
++// position has a longer one. Preserve the deferred decision across batches.
++func (d *deflater) slow(until int) {
++	pos, pending := d.pos, d.pending
++	length, distance := d.length, d.distance
++	for pos < until && len(d.block.tokens) < cap(d.block.tokens) {
++		prev, dist := length, distance
++		length, distance = 2, 0
++		if d.end-pos >= minMatch {
++			candidate := d.insert(pos)
++			if prev < d.config.lazy && d.searchable(pos, candidate) {
++				length, distance = d.longest(pos, candidate, prev)
++				if length <= 5 && d.strategy == Filtered || length == 3 && distance > 4096 {
++					length = 2
++				}
++			}
++		}
++		if prev >= minMatch && length <= prev {
++			d.block.match(prev, dist)
++			stop := pos - 1 + prev
++			d.insertRange(pos+1, min(stop, d.end-minMatch+1))
++			pos = stop
++			length, pending = 2, false
++			continue
++		}
++		if pending {
++			d.block.literal(d.window[pos-1])
++		}
++		pending = true
++		pos++
++	}
++	d.pos, d.pending = pos, pending
++	d.length, d.distance = length, distance
+ }
+ 
+ func (d *deflater) runLength() {
+@@ -256,6 +345,12 @@
+ 				break
+ 			}
+ 		}
++		until := d.end - minLookahead + 1
++		if until <= d.pos {
++			// A flush may consume the tail, but still has to slide at
++			// the usual boundary before examining the next position.
++			until = min(d.end, len(d.window)-minLookahead)
++		}
+ 		switch {
+ 		case d.strategy == HuffmanOnly:
+ 			d.block.literal(d.window[d.pos])
+@@ -263,9 +358,9 @@
+ 		case d.strategy == RLE:
+ 			d.runLength()
+ 		case d.level <= 3:
+-			d.fast()
++			d.fast(until)
+ 		default:
+-			d.slow()
++			d.slow(until)
+ 		}
+ 		d.insertFrom = d.pos
+ 		if len(d.block.tokens) == cap(d.block.tokens) {
+--- a/block.go
++++ b/block.go
+@@ -152,17 +152,39 @@
+ 	out.drain()
+ }
+ 
++// encode packs one complete LZ77 token at a time. The largest match
++// occupies 15+5+15+13 = 48 bits, so keeping fewer than 16 pending bits
++// between tokens leaves enough room for all four fields in a uint64.
+ func (b *block) encode(out *bitWriter, lit, dist []code) {
++	buf, hold, count := out.buf, uint64(out.pending), out.count
+ 	for _, t := range b.tokens {
+ 		if t.distance == 0 {
+-			out.send(lit[t.value])
+-			continue
++			c := lit[t.value]
++			hold |= uint64(c.value) << count
++			count += c.length
++		} else {
++			li, di := int(lengthIndex[t.value]), distanceIndex(int(t.distance))
++			l, d := lit[257+li], dist[di]
++			hold |= uint64(l.value) << count
++			count += l.length
++			hold |= uint64(int(t.value)-lengthBase[li]) << count
++			count += lengthExtra[li]
++			hold |= uint64(d.value) << count
++			count += d.length
++			hold |= uint64(int(t.distance)-distanceBase[di]) << count
++			count += distanceExtra[di]
++			if count >= 32 {
++				buf = binary.LittleEndian.AppendUint32(buf, uint32(hold))
++				hold >>= 32
++				count -= 32
++			}
+ 		}
+-		li, di := int(lengthIndex[t.value]), distanceIndex(int(t.distance))
+-		out.send(lit[257+li])
+-		out.put(int(t.value)-lengthBase[li], lengthExtra[li])
+-		out.send(dist[di])
+-		out.put(int(t.distance)-distanceBase[di], distanceExtra[di])
++		if count >= 16 {
++			buf = binary.LittleEndian.AppendUint16(buf, uint16(hold))
++			hold >>= 16
++			count -= 16
++		}
+ 	}
++	out.buf, out.pending, out.count = buf, uint32(hold), count
+ 	out.send(lit[256])
+ }
