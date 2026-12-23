@@ -59,7 +59,8 @@ var fixedLitDecoder, fixedDistDecoder decoder
 // build rejects over-subscribed and incomplete trees. A single one-bit
 // literal/distance code or an unused distance alphabet is permitted.
 func (d *decoder) build(tree []code, meta bool) error {
-	*d = decoder{}
+	clear(d.count[:])
+	d.longest = 0
 	for _, c := range tree {
 		if c.length != 0 {
 			d.count[c.length]++
@@ -78,6 +79,14 @@ func (d *decoder) build(tree []code, meta bool) error {
 	if left != 0 && (meta || d.longest > 1) {
 		return ErrData
 	}
+	// Short alphabets repeat the same lookup entries for all high bits.
+	// Build one period, then copy it instead of filling all 512 slots
+	// individually. A complete short tree overwrites every entry.
+	size := 1 << min(d.longest, lookupBits)
+	table := d.lookup[:size]
+	if left != 0 || d.longest > lookupBits {
+		clear(table)
+	}
 	next := d.offset
 	for i, c := range tree {
 		n := c.length
@@ -90,10 +99,14 @@ func (d *decoder) build(tree []code, meta bool) error {
 		if n <= lookupBits {
 			v := d.first[n] + index - d.offset[n]
 			start := int(bits.Reverse16(uint16(v)) >> (16 - n))
-			for j := start; j < len(d.lookup); j += 1 << n {
-				d.lookup[j] = uint16(i<<4) | uint16(n)
+			for j := start; j < size; j += 1 << n {
+				table[j] = uint16(i<<4) | uint16(n)
 			}
 		}
+	}
+	for size < len(d.lookup) {
+		copy(d.lookup[size:2*size], d.lookup[:size])
+		size *= 2
 	}
 	return nil
 }
@@ -163,20 +176,26 @@ const (
 )
 
 type inflater struct {
-	bitReader
-	window                    []byte
-	pos, have, size           int
-	lit, dist                 *decoder
+	inflateState
+	// Dynamic tables are scratch space. decoder.build initializes each table
+	// before use, so a reset need not touch them for fixed or stored blocks.
 	literalTree, distanceTree decoder
-	mode                      inflateMode
-	last                      bool
-	extra, literal            uint8
-	remaining, distance       int
+}
+
+type inflateState struct {
+	bitReader
+	window              []byte
+	pos, have, size     int
+	lit, dist           *decoder
+	mode                inflateMode
+	last                bool
+	extra, literal      uint8
+	remaining, distance int
 }
 
 func (z *inflater) reset(src compressedInput, width int, dict []byte) {
 	// A stream decoded into a single output slice needs no separate history.
-	*z = inflater{bitReader: bitReader{src: src}, window: z.window[:0], size: 1 << width}
+	z.inflateState = inflateState{bitReader: bitReader{src: src}, window: z.window[:0], size: 1 << width}
 	z.remember(dict)
 }
 

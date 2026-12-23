@@ -249,6 +249,102 @@ func TestInflaterResetAndErrors(t *testing.T) {
 	check([]byte{3, 0}, NoFlush, nil)
 }
 
+func TestInflateLookupReuse(t *testing.T) {
+	// Rebuild the same table with complete, long, empty, and one-symbol
+	// trees. Every prefix must match the canonical codes or the slow path.
+	d := fixedLitDecoder
+	for _, width := range []int{5, 1, 9, 15, 0, 8, 2, 7, 10, 3, 4, 6, -1} {
+		var tree []code
+		if width < 0 {
+			tree = []code{{length: 1}}
+		} else if width > 0 {
+			tree = make([]code, width+1)
+			for i := range tree {
+				tree[i].length = uint8(min(i+1, width))
+			}
+		}
+		canonical(tree)
+		if err := d.build(tree, false); err != nil {
+			t.Fatal(width, err)
+		}
+		var want [1 << lookupBits]uint16
+		for sym, c := range tree {
+			if c.length <= lookupBits {
+				for j := int(c.value); j < len(want); j += 1 << c.length {
+					want[j] = uint16(sym<<4) | uint16(c.length)
+				}
+			}
+		}
+		if d.lookup != want {
+			t.Fatalf("incorrect lookup after rebuilding with width %d", width)
+		}
+	}
+}
+
+func TestInflaterReuseTables(t *testing.T) {
+	dynamic := bytes.Repeat([]byte("a short repeated phrase with spaces "), 1000)
+	raw := rawStream(t, dynamic, 6, DefaultStrategy)
+	if raw[0]>>1&3 != 2 {
+		t.Fatal("expected dynamic block")
+	}
+	var z Inflater
+	buf := make([]byte, len(dynamic))
+	// Abandon the stream inside its header and again after building the
+	// tables. A later stream may use different tables and window sizes.
+	for _, cut := range []int{3, len(raw) - 1} {
+		if err := z.Reset(15); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := z.Inflate(buf, raw[:cut], NoFlush); err != nil || !r.NeedInput {
+			t.Fatalf("partial stream: %+v %v", r, err)
+		}
+		if err := z.Reset(8); err != nil {
+			t.Fatal(err)
+		}
+		// A match at the start of a new stream must not find old history.
+		if _, err := z.Inflate(buf, []byte{3, 2, 0}, NoFlush); err != ErrData {
+			t.Fatalf("old history after reset: %v", err)
+		}
+		if err := z.Reset(15); err != nil {
+			t.Fatal(err)
+		}
+		clear(buf)
+		r, err := z.Inflate(buf, raw, NoFlush)
+		if err != nil || !r.StreamEnd || r.Produced != len(dynamic) || !bytes.Equal(buf, dynamic) {
+			t.Fatalf("after reset: %+v %v", r, err)
+		}
+	}
+}
+
+func BenchmarkInflaterResetSmall(b *testing.B) {
+	for _, tc := range []struct {
+		name     string
+		plain    []byte
+		strategy Strategy
+	}{
+		{"fixed", bytes.Repeat([]byte{'x'}, 64), Fixed},
+		{"dynamic", sample(256, 16), DefaultStrategy},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			src := rawStream(b, tc.plain, 6, tc.strategy)
+			dst := make([]byte, len(tc.plain))
+			var z Inflater
+			b.ReportAllocs()
+			b.SetBytes(int64(len(dst)))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := z.Reset(15); err != nil {
+					b.Fatal(err)
+				}
+				r, err := z.Inflate(dst, src, NoFlush)
+				if err != nil || !r.StreamEnd || r.Produced != len(dst) {
+					b.Fatalf("decode: %+v %v", r, err)
+				}
+			}
+		})
+	}
+}
+
 func TestInflaterStrictWindow(t *testing.T) {
 	var z Inflater
 	for w := 15; w >= 8; w-- {
