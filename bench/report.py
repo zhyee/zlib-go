@@ -13,11 +13,11 @@ env = json.loads((OUT / "environment.json").read_text())
 libs = {"local": "zlib-go", "stdlib": "compress/zlib", "c": "C zlib 1.4"}
 paired = "before" in env.get("workers_sha256", {})
 if paired:
-    libs = {"before": "优化前", **libs}
-    libs["local"] = "优化后"
-datasets = {"logs1m": "JSON 日志 · 1 MiB", "logs4k": "JSON 日志 · 4 KiB",
-            "sources": "zlib 源码", "random1m": "随机字节 · 1 MiB"}
-modes = {"new": "每次新建", "reset": "复用 Reset"}
+    libs = {"before": "zlib-go (before)", **libs}
+    libs["local"] = "zlib-go (after)"
+datasets = {"logs1m": "1 MiB JSON logs", "logs4k": "4 KiB JSON logs",
+            "sources": "zlib source", "random1m": "1 MiB random bytes"}
+modes = {"new": "New per operation", "reset": "Reuse with Reset"}
 levels = sorted(map(str, env.get("levels", [1, 6, 9])), key=lambda n: (n != "6", n))
 
 
@@ -59,8 +59,8 @@ for k, samples in groups.items():
         assert math.isclose(float(s[field]), statistics.median(float(r[field]) for r in samples))
 
 page = """<!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>zlib 性能对比</title>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>zlib-go benchmarks</title>
 <style>
 *{box-sizing:border-box}body{margin:0 auto;padding:32px 20px;max-width:1130px;color:#142d42;background:#f4f7fa;font:15px/1.55 -apple-system,BlinkMacSystemFont,sans-serif;font-variant-numeric:tabular-nums}
 h1{font-size:30px;letter-spacing:-1px;margin:0}p{color:#476077;margin:6px 0 16px}nav{display:flex;flex-wrap:wrap;gap:14px;margin:24px 0}
@@ -75,10 +75,11 @@ strong{text-align:right}table{width:100%;border-collapse:collapse;white-space:no
 td,th{padding:10px 9px;text-align:right;border-bottom:1px solid #edf1f6}td:first-child,th:first-child{text-align:left}td:first-child{color:var(--ink);font-weight:600}
 th{font-size:13px;color:#49617b}footer{margin:15px 0;color:#476077;font-size:14px}
 </style>
-<h1>zlib 压缩与解压性能</h1>
+<h1>zlib compression and decompression benchmarks</h1>
 """
-page += f'<p>{escape(env["go"])} · {escape(env["cc"].split(" (")[0])} -O3 · 每组 {env["rounds"]} 轮，每轮至少 {env["target_ms"]} ms，取中位数</p><nav>'
-for name, options in [("数据", datasets), ("级别", {l:l for l in levels}), ("模式", modes)]:
+page += (f'<p>{escape(env["go"])} · {escape(env["cc"].split(" (")[0])} -O3 · '
+         f'Medians over {env["rounds"]} rounds of at least {env["target_ms"]} ms each</p><nav>')
+for name, options in [("Dataset", datasets), ("Level", {l:l for l in levels}), ("Mode", modes)]:
     page += f'<label>{name}<select>' + "".join(f'<option value="{v}">{t}</option>' for v,t in options.items()) + '</select></label>'
 page += '</nav>'
 
@@ -102,26 +103,30 @@ for i, k in enumerate(itertools.product(datasets, levels, modes)):
         decode_ratio = float(dec[1]["mib_s"]) / float(dec[0]["mib_s"])
         delta = int(new["compressed_bytes"]) - int(old["compressed_bytes"])
         same = old["matches_c"] == new["matches_c"] == "1"
-        output = "两版输出均与 C zlib 1.4 逐字节一致" if same else f"压缩大小变化 {delta:+,} B"
-        page += (f'<p>压缩吞吐为优化前的 <b>{encode_ratio:.2f} 倍</b> · '
-                 f'解压吞吐为优化前的 <b>{decode_ratio:.2f} 倍</b> · '
-                 f'压缩后占比 {float(old["percent"]):.3f}% → {float(new["percent"]):.3f}% · {output}</p>')
+        output = " · Both builds match C zlib 1.4 byte for byte" if same else ""
+        page += (f'<p>zlib-go throughput relative to baseline · Compression <b>{encode_ratio:.2f}×</b> · '
+                 f'Decompression <b>{decode_ratio:.2f}×</b> · Decompression allocations '
+                 f'{float(dec[0]["bytes_op"])/1024:.2f} → {float(dec[1]["bytes_op"])/1024:.2f} KiB/op<br>'
+                 f'Compressed size {float(old["percent"]):.3f}% → {float(new["percent"]):.3f}% '
+                 f'of input ({delta:+,} B){output}</p>')
     page += '<div class="grid">'
     for title, data, field, unit, digits in [
-            ("压缩吞吐", enc, "mib_s", "MiB/s ↑", 1),
-            ("解压吞吐", dec, "mib_s", "MiB/s ↑", 1),
-            ("压缩后占原始大小", enc, "percent", "% ↓", 3)]:
+            ("Compression", enc, "mib_s", "MiB/s ↑", 1),
+            ("Decompression", dec, "mib_s", "MiB/s ↑", 1),
+            ("Compressed size", enc, "percent", "% of input ↓", 3)]:
         page += chart(title, unit, [float(r[field]) for r in data], digits)
-    page += '</div><article><h2>内存与输出大小 <small>压缩 / 解压</small></h2><table><thead><tr><th>实现</th><th>压缩后 B</th><th>分配 KiB/op</th><th>分配次数/op</th><th>首轮峰值 RSS MiB</th></tr></thead><tbody>'
+    page += ('</div><article><h2>Memory use and output size <small>Compression / decompression</small></h2>'
+             '<table><thead><tr><th>Implementation</th><th>Compressed bytes</th><th>Allocated (KiB/op)</th>'
+             '<th>Allocations/op</th><th>Peak RSS (MiB)</th></tr></thead><tbody>')
     for lib, e, d in zip(libs, enc, dec):
         page += f'<tr class="{lib}"><td>{libs[lib]}</td><td>{int(e["compressed_bytes"]):,}</td>'
         for field, scale in [("bytes_op",1024), ("allocs_op",1), ("peak_rss_mib",1)]:
             page += '<td>'+" / ".join(f'{float(r[field])/scale:.2f}' for r in [e,d])+'</td>'
         page += '</tr>'
     page += '</tbody></table></article></section>'
-page += """<footer>所有解码器使用相同级别的 C 版压缩流。速度按未压缩字节数计算，每张图各自从零起算。<br>
-预分配输入输出缓冲区。Go 统计堆分配，C 统计 zalloc 请求。Reset 复用已有内存，0.00 表示按两位小数显示。<br>
-RSS 是新进程首次处理完成时的高水位，包含运行时和输入输出缓冲区。每个配置只测一次。</footer>
+page += """<footer>All decoders use the same C zlib stream for the selected level. Throughput uses uncompressed bytes. Each chart has its own scale starting at zero.<br>
+Input and output buffers are preallocated. Go counts heap allocations and C counts zalloc requests. Reset reuses existing memory. Small allocations can round to 0.00.<br>
+Peak RSS is measured once per configuration after the first operation in a fresh process. It includes the runtime and input and output buffers.</footer>
 <script>
 const controls = Array.from(document.querySelectorAll('select'));
 function refresh(){

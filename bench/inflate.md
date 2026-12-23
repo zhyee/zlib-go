@@ -1,55 +1,103 @@
-# 解压优化前后对比
+# Decompression performance before and after optimization
 
-[全部级别交互图表](results/inflate/index.html) · [6 级复测图表](results/inflate/recheck/index.html) · [复现方法](method.md)
+[All levels](results/inflate/index.html) · [Level 6 rerun](results/inflate/recheck/index.html) · [Methodology](method.md)
 
-此次在同一台 Apple M6 上先保存改动前的可执行文件，再编译优化版，与 Go 1.26.4 标准库和 C zlib 1.4（Apple Clang 21.0.0，`-O3`）一起测量。新旧版本相邻执行、交替顺序。四个解码器使用同一份 C 版压缩流，输出逐字节核对。速度按未压缩字节数计算，单位 MiB/s。倍数为优化后与优化前的吞吐中位数之比。
+**Decompression throughput for 1 MiB of JSON logs rose to about 2.9 times
+the baseline in both runs with a new reader per operation.** Throughput
+rose from 361.9 to 1050.5 MiB/s in the full run and from 249.3 to 718.6 MiB/s
+in the rerun. On this input in the rerun, zlib-go outperformed C zlib with a
+new reader and trailed it with Reset. The random data consisted mostly of
+stored blocks, so its larger speedups are a poor predictor of log performance.
 
-**1 MiB 日志的解压吞吐在两次新建模式测试中均达到优化前的约 2.9 倍。** 绝对值有波动，第一轮为 361.9 → 1050.5 MiB/s，复测为 249.3 → 718.6 MiB/s。对比原版 C 时需看具体输入与模式，复测中本库在 1 MiB 日志新建模式领先，Reset 模式落后。随机数据主要由存储块组成，其加速幅度不宜外推到日志。
+The benchmark used a baseline executable saved before the changes, the
+optimized build, Go 1.26.4's `compress/zlib`, and C zlib 1.4 compiled with
+Apple Clang 21.0.0 (`-O3`). All four ran on the same Apple M6. The two
+zlib-go builds ran back to back, alternating which ran first. Each decoder
+read the same stream produced by C zlib, and the benchmark checked its
+output byte for byte against the original input.
 
-## 6 级复测
+Throughput is in MiB/s of uncompressed data. Speedup is the optimized
+build's median throughput divided by the baseline median.
 
-4 份输入、两种生命周期、压缩与解压、4 个实现共 64 组配置。每组单独跑 7 轮，每轮至少 200 ms。JSON 为固定种子生成的模拟日志，源码为 346,763 字节的原版 zlib C 源文件。
+## Level 6 rerun
 
-| 输入 | 模式 | 优化前 | 优化后 | 解压倍数 | Go 标准库 | C zlib 1.4 |
+The rerun covered 64 configurations across four inputs, two modes, two
+operations (compression and decompression), and four implementations.
+Each configuration ran for seven rounds of at least 200 ms each. The
+benchmark used a fixed seed to generate the JSON logs. The source input
+contained 346,763 bytes of C code from zlib 1.4.
+
+The table shows decompression throughput. **New** creates a reader for
+each operation. **Reset** reuses it.
+
+| Input | Mode | Before | After | Speedup | compress/zlib | C zlib 1.4 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 4 KiB JSON 日志 | 新建 | 252.1 | 688.5 | **2.73×** | 406.4 | 701.8 |
-| 1 MiB JSON 日志 | 新建 | 249.3 | 718.6 | **2.88×** | 479.4 | 676.4 |
-| zlib 源码 | 新建 | 274.0 | 621.2 | **2.27×** | 358.7 | 780.4 |
-| 1 MiB 随机字节 | 新建 | 422.2 | 6633.5 | **15.71×** | 3126.6 | 3791.1 |
-| 4 KiB JSON 日志 | Reset | 352.4 | 823.5 | **2.34×** | 440.1 | 793.5 |
-| 1 MiB JSON 日志 | Reset | 349.9 | 678.5 | **1.94×** | 471.3 | 935.0 |
-| zlib 源码 | Reset | 225.3 | 684.3 | **3.04×** | 350.6 | 769.1 |
-| 1 MiB 随机字节 | Reset | 308.9 | 3783.3 | **12.25×** | 3600.3 | 3755.1 |
+| 4 KiB JSON logs | New | 252.1 | 688.5 | **2.73×** | 406.4 | 701.8 |
+| 1 MiB JSON logs | New | 249.3 | 718.6 | **2.88×** | 479.4 | 676.4 |
+| zlib source | New | 274.0 | 621.2 | **2.27×** | 358.7 | 780.4 |
+| 1 MiB random bytes | New | 422.2 | 6633.5 | **15.71×** | 3126.6 | 3791.1 |
+| 4 KiB JSON logs | Reset | 352.4 | 823.5 | **2.34×** | 440.1 | 793.5 |
+| 1 MiB JSON logs | Reset | 349.9 | 678.5 | **1.94×** | 471.3 | 935.0 |
+| zlib source | Reset | 225.3 | 684.3 | **3.04×** | 350.6 | 769.1 |
+| 1 MiB random bytes | Reset | 308.9 | 3783.3 | **12.25×** | 3600.3 | 3755.1 |
 
-## 内存与压缩输出
+## Memory use and compressed output
 
-以下为 6 级复测，每次新建时的数据。分配量是每次解压新增的 Go 堆分配，RSS 是进程完成第一次操作时的高水位，包含运行时和输入输出缓冲区。压缩占比为压缩后字节数除以原始大小。
+These figures come from the level 6 rerun in New mode. Arrows show the
+baseline and optimized values. Allocations measure Go heap bytes allocated
+per decompression. Peak RSS is the process high-water mark after the first
+decompression, including the runtime and the input and output buffers.
+Compressed size is also shown as a percentage of the original size.
 
-| 输入 | 解压分配 KiB/op 前 → 后 | 峰值 RSS MiB 前 → 后 | 压缩吞吐前 → 后 | 压缩后字节数 | 压缩占比 |
+| Input | Allocated (KiB/op) | Peak RSS (MiB) | Compression (MiB/s) | Compressed bytes | % of input |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 4 KiB JSON 日志 | 36.75 → 4.75 | 4.52 → 4.67 | 137.2 → 123.5 | 924 | 22.559% |
-| 1 MiB JSON 日志 | 36.75 → 36.75 | 6.17 → 6.14 | 114.0 → 114.1 | 196,328 | 18.723% |
-| zlib 源码 | 36.75 → 36.75 | 4.92 → 5.22 | 55.3 → 59.2 | 80,746 | 23.286% |
-| 1 MiB 随机字节 | 36.75 → 36.75 | 6.86 → 6.69 | 47.8 → 63.8 | 1,048,902 | 100.031% |
+| 4 KiB JSON logs | 36.75 → 4.75 | 4.52 → 4.67 | 137.2 → 123.5 | 924 | 22.559% |
+| 1 MiB JSON logs | 36.75 → 36.75 | 6.17 → 6.14 | 114.0 → 114.1 | 196,328 | 18.723% |
+| zlib source | 36.75 → 36.75 | 4.92 → 5.22 | 55.3 → 59.2 | 80,746 | 23.286% |
+| 1 MiB random bytes | 36.75 → 36.75 | 6.86 → 6.69 | 47.8 → 63.8 | 1,048,902 | 100.031% |
 
-4 KiB 日志的单次堆分配减少 32 KiB，进程峰值没有同步下降。压缩匹配和编码逻辑未改动，压缩与解压共用的 Adler-32 校验经过优化。4 KiB 日志压缩在复测中慢约 10%，全量测试中为 144.0 → 144.7 MiB/s，两次未呈现一致趋势。
+For 4 KiB logs, heap allocations fell by 32 KiB per decompression while
+peak RSS remained roughly the same. The changes optimized the Adler-32
+checksum shared by compression and decompression. The compressor's match
+search and encoding logic stayed the same. Compression of 4 KiB logs slowed
+by about 10% in the rerun, but the full run showed little change
+(144.0 → 144.7 MiB/s). The two runs showed no consistent trend.
 
-## 全量测试
+## Full run
 
-首次运行共 192 组配置，每组 5 轮，每轮至少 120 ms。以下为每次新建时的解压倍数。全部 24 组本库压缩配置的结果均与原版 C 逐字节一致。
+The full run covered 192 configurations, each with five rounds of at least
+120 ms. The table shows decompression speedups with a new reader for each
+operation. In all 24 compression configurations, zlib-go matched C zlib
+byte for byte.
 
-| 输入 | 1 级 | 6 级 | 9 级 |
+| Input | Level 1 | Level 6 | Level 9 |
 | --- | ---: | ---: | ---: |
-| 4 KiB JSON 日志 | 2.39× | 2.44× | 2.68× |
-| 1 MiB JSON 日志 | 2.66× | 2.90× | 2.61× |
-| zlib 源码 | 3.13× | 3.24× | 3.43× |
-| 1 MiB 随机字节 | 15.81× | 15.69× | 15.72× |
+| 4 KiB JSON logs | 2.39× | 2.44× | 2.68× |
+| 1 MiB JSON logs | 2.66× | 2.90× | 2.61× |
+| zlib source | 3.13× | 3.24× | 3.43× |
+| 1 MiB random bytes | 15.81× | 15.69× | 15.72× |
 
-原始记录保留了每轮计数器与耗时。可查看[全量汇总](results/inflate/summary.csv)、[全量样本](results/inflate/samples.csv)、[复测汇总](results/inflate/recheck/summary.csv)和[复测样本](results/inflate/recheck/samples.csv)。[环境记录](results/inflate/environment.json)包含输入数据和基准程序的 SHA-256。
+The [full summary](results/inflate/summary.csv), [full samples](results/inflate/samples.csv),
+[rerun summary](results/inflate/recheck/summary.csv), and [rerun samples](results/inflate/recheck/samples.csv)
+include the aggregate results and per-round counters and timings.
+The [environment record](results/inflate/environment.json) includes SHA-256
+digests for the inputs and benchmark executables.
 
-## 实现与适用范围
+## Implementation and scope
 
-- [inflate.go](../inflate.go) 批量读取存储块，直接从本次输出回溯。跨调用只保留仍能引用的窗口尾部，重叠匹配使用已解出的前缀逐步扩展。
-- [inffast.go](../inffast.go) 使用 64 位缓冲区解码 Huffman 符号，只推进实际消费的字节。对 `bytes.Reader`、`bytes.Buffer` 和 `bufio.Reader` 启用快速路径。短输入、剩余输出空间小于 258 字节或其他字节读取器仍使用逐位路径。
-- [checksum.go](../checksum.go) 每组并行累计 8 个字节列，保留 Adler-32 的取模边界。CRC-32 逻辑未改动。
-- 本测试使用 `bytes.Reader` 和预分配的大输出缓冲。网络输入、频繁小块读取、分段到达的数据需要按实际调用方式单独评估。
+- [inflate.go](../inflate.go) reads stored blocks in bulk and resolves
+  back-references directly from the current output. Between calls, it
+  retains only the portion of the history window that later matches can
+  still reach. For overlapping matches, it repeatedly extends the output
+  using the prefix it has already decoded.
+- [inffast.go](../inffast.go) decodes Huffman symbols using a 64-bit buffer
+  and advances the input by exactly the number of bytes consumed. The fast
+  path supports `bytes.Reader`, `bytes.Buffer`, and `bufio.Reader`. The
+  bit-by-bit path handles short input, fewer than 258 bytes of remaining
+  output space, and other byte readers.
+- [checksum.go](../checksum.go) accumulates eight byte columns in parallel
+  and preserves the Adler-32 modular reduction intervals. The CRC-32
+  implementation stayed the same.
+- The benchmark used `bytes.Reader` and large, preallocated output buffers.
+  Measure network input, frequent small reads, and fragmented input with
+  the read patterns your application uses.

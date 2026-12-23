@@ -1,61 +1,109 @@
-# zlib-go、Go 标准库与 C zlib 1.4 实测
+# Benchmark results for zlib-go, Go's compress/zlib, and C zlib 1.4
 
-本页保留首次三方实测。后续结果见[解压优化前后对比](inflate.md)、[压缩优化前后对比](deflate.md)和[最新交互图表](results/deflate/index.html)。
+This report records the initial comparison of all three implementations.
+For later results, see the [decompression optimizations](inflate.md),
+[compression optimizations](deflate.md), and [latest interactive charts](results/deflate/index.html).
 
-[交互图表](results/index.html) · [各配置中位数](results/summary.csv) · [逐轮样本](results/samples.csv) · [环境和输入摘要](results/environment.json) · [复现方法](method.md)
+[Interactive charts](results/index.html) · [Medians by configuration](results/summary.csv) · [Raw samples](results/samples.csv) · [Environment and inputs](results/environment.json) · [Methodology](method.md)
 
-在 Apple M6、24 GiB 内存、macOS arm64 上使用 Go 1.26.4 和 Apple Clang 21.0.0（`-O3`）。三方串行执行。首轮测 144 组配置，每组 5 轮，每轮至少 120 ms，以下表格取中位数。吞吐单位为 MiB/s，按原始字节数计算。压缩后占比越低越好。解压均使用同一份 C 版压缩流。
+The benchmarks ran sequentially on an Apple M6 with 24 GiB of memory
+running macOS on arm64. The builds used Go 1.26.4 and Apple Clang 21.0.0
+(`-O3`). The initial run covered 144 configurations. Each configuration
+ran for five rounds of at least 120 ms each.
 
-## 6 级下的数据类型差异
+The tables report medians. Throughput is in MiB/s of uncompressed data.
+Compressed size is a percentage of the original size, so lower is better.
+All decoders used the same stream produced by C zlib for each input and level.
 
-每次新建编解码器，复用输入输出缓冲区。每列依次为 **zlib-go / Go 标准库 / C zlib 1.4**。
+## Level 6 results by input
 
-| 输入 | 压缩吞吐 | 解压吞吐 | 压缩后占比 |
+Each operation created a new compressor or decompressor and reused the input
+and output buffers. Each cell lists **zlib-go / compress/zlib / C zlib 1.4**
+in that order. The JSON logs are synthetic.
+
+| Input | Compression (MiB/s) | Decompression (MiB/s) | Compressed size |
 | --- | ---: | ---: | ---: |
-| 4 KiB 模拟 JSON 日志 | 141.5 / 98.3 / 252.2 | 312.6 / 450.0 / 814.4 | 22.56% / 22.12% / 22.56% |
-| 1 MiB 模拟 JSON 日志 | 96.1 / 146.2 / 134.1 | 340.8 / 520.9 / 923.0 | 18.72% / 17.39% / 18.72% |
-| 346,763 字节 zlib 源码 | 61.5 / 65.6 / 69.9 | 294.3 / 454.0 / 991.2 | 23.29% / 23.33% / 23.29% |
-| 1 MiB 随机字节 | 70.6 / 137.5 / 86.1 | 460.3 / 3527.5 / 3947.0 | 100.031% / 100.032% / 100.031% |
+| 4 KiB JSON logs | 141.5 / 98.3 / 252.2 | 312.6 / 450.0 / 814.4 | 22.56% / 22.12% / 22.56% |
+| 1 MiB JSON logs | 96.1 / 146.2 / 134.1 | 340.8 / 520.9 / 923.0 | 18.72% / 17.39% / 18.72% |
+| zlib source (346,763 bytes) | 61.5 / 65.6 / 69.9 | 294.3 / 454.0 / 991.2 | 23.29% / 23.33% / 23.29% |
+| 1 MiB random bytes | 70.6 / 137.5 / 86.1 | 460.3 / 3527.5 / 3947.0 | 100.031% / 100.032% / 100.031% |
 
-当前库在小包新建压缩器时有优势。数据换成大块日志后，标准库吞吐更高且输出更小。解压的差距在随机字节上最大，值得优先检查 [inflate.go](../inflate.go) 中存储块逐字节读取与历史窗口写入的开销。定位实际 CPU 占比还需 profiling。
+On the 4 KiB logs, zlib-go compressed faster than `compress/zlib` with a
+new writer per operation. On the 1 MiB logs, `compress/zlib` was faster
+and produced a smaller stream. Random bytes showed the largest gap in
+decompression throughput. The initial results pointed to byte-by-byte reads
+of stored blocks and writes to the history window in [inflate.go](../inflate.go)
+as candidates for CPU profiling.
 
-## 压缩级别取舍
+## Choosing a compression level
 
-1 MiB 模拟 JSON 日志，每次新建。括号内为压缩后字节数。
+These results use 1 MiB of synthetic JSON logs and a new compressor per
+operation. Each cell shows throughput in MiB/s with the compressed size in
+bytes in parentheses.
 
-| 级别 | zlib-go 压缩吞吐 | 标准库压缩吞吐 | C 压缩吞吐 |
+| Level | zlib-go | compress/zlib | C zlib 1.4 |
 | --- | ---: | ---: | ---: |
-| 1 | 237.4（233,250） | 321.9（218,213） | 400.1（233,250） |
-| 6 | 96.1（196,328） | 146.2（182,349） | 134.1（196,328） |
-| 9 | 45.9（189,288） | 77.3（175,737） | 57.3（189,288） |
+| 1 | 237.4 (233,250) | 321.9 (218,213) | 400.1 (233,250) |
+| 6 | 96.1 (196,328) | 146.2 (182,349) | 134.1 (196,328) |
+| 9 | 45.9 (189,288) | 77.3 (175,737) | 57.3 (189,288) |
 
-本库从 6 级提高到 9 级，每 MiB 少了 7,040 字节，吞吐下降约 52%。在本次四份输入、三个压缩级别和两种生命周期组成的 24 组压缩配置中，本库输出都与 C 版逐字节一致。
+Moving from level 6 to level 9 saved 7,040 bytes per MiB in zlib-go and
+reduced throughput by about 52%. Across all 24 compression configurations
+(four inputs, three levels, and two reuse modes), zlib-go produced output
+identical to C zlib byte for byte.
 
-## 内存和复用
+## Memory use and reuse
 
-1 MiB 模拟 JSON 日志，6 级。表中每个数对均为 **压缩 / 解压**。
+These results use 1 MiB of synthetic JSON logs at level 6. Each pair shows
+**compression / decompression**. **New** creates a fresh reader or writer
+for each operation. **Reset** reuses an existing one.
 
-| 实现 | 新建分配 KiB/op | 首次操作峰值 RSS MiB | Reset 分配 KiB/op | Reset 吞吐 MiB/s |
+| Implementation | New (KiB/op) | New peak RSS (MiB) | Reset (KiB/op) | Reset (MiB/s) |
 | --- | ---: | ---: | ---: | ---: |
 | zlib-go | 341.74 / 36.75 | 7.45 / 6.05 | 0.00 / 0.00 | 113.1 / 360.5 |
 | compress/zlib | 794.74 / 42.59 | 7.36 / 5.73 | 0.00 / 2.98 | 151.0 / 519.9 |
 | C zlib 1.4 | 261.83 / 7.01 | 3.84 / 2.62 | 0.00 / 0.00 | 132.6 / 927.8 |
 
-本库新建压缩器的分配量比标准库低约 57%，两者的进程峰值 RSS 接近。Go 统计堆分配，C 统计分配请求量。RSS 包含运行时与输入输出缓冲。C 一次性解压到足够大的连续空间，通常无需额外申请历史窗口。Reset 数值按两位小数展示，复用时仍持有已有工作区。
+A new zlib-go compressor allocated about 57% fewer bytes than `compress/zlib`.
+The two processes had similar peak resident set sizes (RSS). Go reports heap
+allocations and C reports bytes requested from the allocator. The benchmark
+records peak RSS after the first operation. It includes the runtime and
+the input and output buffers.
 
-## 6 级独立复测
+C zlib decoded each stream into a single contiguous buffer large enough to
+hold the full output, which usually avoids allocating a separate history
+window. The Reset figures are rounded to two decimal places. A reused
+compressor or decompressor still holds its existing workspace.
 
-[复测图表](results/recheck/index.html) · [复测汇总](results/recheck/summary.csv) · [复测原始样本](results/recheck/samples.csv)
+## Independent level 6 rerun
 
-首轮部分配置波动较大，因此对全部 48 个 6 级配置独立复测，每组 7 轮，每轮至少 200 ms。输出大小与首轮一致。以下是每次新建时的复测吞吐中位数，每个数对为 **压缩 / 解压**，单位 MiB/s。
+[Interactive charts](results/recheck/index.html) · [Summary](results/recheck/summary.csv) · [Raw samples](results/recheck/samples.csv)
 
-| 输入 | zlib-go | compress/zlib | C zlib 1.4 |
+Several configurations varied considerably in the initial run. The rerun
+covered all 48 level 6 configurations, with seven rounds of at least 200 ms
+each. Compressed sizes matched the initial run. Each pair below shows
+median **compression / decompression** throughput in MiB/s with a fresh
+reader or writer per operation.
+
+| Input | zlib-go | compress/zlib | C zlib 1.4 |
 | --- | ---: | ---: | ---: |
-| 4 KiB 模拟 JSON 日志 | 142.7 / 329.6 | 98.7 / 454.1 | 251.9 / 798.6 |
-| 1 MiB 模拟 JSON 日志 | 116.5 / 359.1 | 148.9 / 526.8 | 141.9 / 926.5 |
-| zlib 源码 | 60.3 / 306.1 | 67.4 / 438.2 | 66.2 / 848.6 |
-| 1 MiB 随机字节 | 71.7 / 443.1 | 139.1 / 3645.4 | 91.1 / 4029.4 |
+| 4 KiB JSON logs | 142.7 / 329.6 | 98.7 / 454.1 | 251.9 / 798.6 |
+| 1 MiB JSON logs | 116.5 / 359.1 | 148.9 / 526.8 | 141.9 / 926.5 |
+| zlib source | 60.3 / 306.1 | 67.4 / 438.2 | 66.2 / 848.6 |
+| 1 MiB random bytes | 71.7 / 443.1 | 139.1 / 3645.4 | 91.1 / 4029.4 |
 
-1 MiB 日志下，本库新建压缩器的首轮吞吐范围为 67.7–108.9 MiB/s，复测为 114.4–117.1 MiB/s，两组中位数相差约 21%。两次测量中本库的压缩和解压吞吐都低于另两者。复测时本库与标准库新建的压缩进程峰值 RSS 分别为 7.17 和 7.41 MiB，解压为 6.00 和 6.08 MiB，C 版分别为 3.84 和 2.62 MiB。
+On the 1 MiB logs, zlib-go compression throughput with a new writer ranged
+from 67.7 to 108.9 MiB/s in the initial run and from 114.4 to 117.1 MiB/s
+in the rerun. The medians differed by about 21%. Both compression and
+decompression were slower than the other two implementations in both runs
+on this input.
 
-4 KiB 日志下，本库新建压缩器的复测吞吐比标准库高约 45%，Reset 后为 181.9 对 154.9 MiB/s，领先约 17%。每份小包比标准库多 18 字节。两次实测均表明，复用的主要收益是减少分配，大块日志的速度收益随轮次变化。
+In the rerun, peak process RSS for compression was 7.17 MiB for zlib-go,
+7.41 MiB for `compress/zlib`, and 3.84 MiB for C zlib. The corresponding
+decompression figures were 6.00, 6.08, and 2.62 MiB.
+
+On the 4 KiB logs, zlib-go compressed about 45% faster than `compress/zlib`
+with a new writer. With Reset, it reached 181.9 versus 154.9 MiB/s, a lead
+of about 17%. Each compressed stream was 18 bytes larger than the standard
+library's output. Across both runs, the most consistent benefit of reuse
+was fewer allocations. Throughput gains on larger logs varied between runs.

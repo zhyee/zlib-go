@@ -1,10 +1,19 @@
-# 基准测试方法
+# Benchmark methodology
 
-测试使用同一台机器，按固定随机顺序串行启动独立进程。每个进程只测一种实现、一种操作、一份输入、一种压缩级别和一种生命周期。两套 Go 实现编入同一个可执行文件，使用相同的读写循环。原版 C zlib 由源码直接编译，启动时检查 `zlibVersion()`。Python 负责任务调度、校验和统计。
+The benchmark runs one process at a time on a single machine. The runner
+shuffles the configurations with a fixed seed. Each process measures one
+implementation, operation, input, compression level, and reuse mode. Both Go
+implementations share a single executable and the same read and write loops.
+The runner compiles the C worker directly from the upstream zlib source.
+The worker checks `zlibVersion()` at startup. Python schedules the runs,
+verifies the results, and computes the statistics.
 
-## 如何复现
+## Reproduce the benchmarks
 
-使用 macOS 或 Linux、Go 1.22 及以上版本、Python 3.9 及以上版本、C 编译器和解压后的 [madler/zlib v1.4](https://github.com/madler/zlib/releases/tag/v1.4)。从项目根目录运行下列命令。建议选一个新目录存放结果，以保留历史数据。
+Use macOS or Linux with Go 1.22 or later, Python 3.9 or later, a C compiler,
+and the extracted [madler/zlib 1.4 source](https://github.com/madler/zlib/releases/tag/v1.4).
+Set `Z` to the source directory and run these commands from the repository
+root. The commands create a fresh output directory to preserve earlier runs.
 
 ```sh
 Z=/path/to/zlib-1.4
@@ -16,36 +25,109 @@ python3 bench/report.py "$OUT/recheck"
 echo "$OUT"
 ```
 
-每次运行会生成以下文件。
+Each run produces four files.
 
-- `environment.json` 记录软件版本、测试参数和每份输入的长度及 SHA-256。
-- `samples.csv` 保存每轮操作数、实际耗时、总分配字节数和分配次数等原始读数。C 的分配统计由独立探针测量每次请求量，再乘该轮操作次数。
-- `summary.csv` 汇总每个配置的中位数与吞吐范围。`matches_c` 为 1 表示压缩结果与 C 版逐字节相同。解压行的 `compressed_bytes` 是统一 C 流的大小。
-- `index.html` 可直接在本地浏览器打开，无外部资源。报告生成程序会核对每组样本数、压缩大小、计时下限，以及从原始计数器重新算出的各项指标。
+- `environment.json` records software versions, benchmark parameters, and
+  the size and SHA-256 digest of each input.
+- `samples.csv` stores the raw counters for each round, including operation
+  count, elapsed time, total bytes allocated, and allocation count. For C,
+  a separate probe measures allocation requests per operation. The worker
+  multiplies those figures by the operation count for the round.
+- `summary.csv` lists the medians and throughput range for each configuration.
+  A `matches_c` value of `1` means that the compressed output matches C zlib
+  byte for byte. For decompression rows, `compressed_bytes` is the size of
+  the shared input stream produced by C zlib.
+- `index.html` is a self-contained report you can open in a local browser.
+  The report generator checks the sample count, compressed size, minimum
+  duration, and metrics recomputed from the raw counters for each configuration.
 
-### 同机比较两个版本
+### Compare two builds on the same machine
 
-在改动代码之前先保存一次 Go 基准程序。改动后用同一个终端、相同的 Go 工具链和相同的原版 zlib 源码运行下半部分。只传入自己构建并信任的基准程序。
+Save a copy of the Go benchmark executable before changing the code.
+After making the changes, run the remaining commands in the same shell
+with the same Go toolchain and zlib source. Use only a trusted baseline
+executable you built yourself.
 
 ```sh
 T=$(mktemp -d)
 CGO_ENABLED=0 go build -o "$T/baseline" ./bench/go
 
-# 完成改动后
+# After making the changes
 python3 bench/run.py "$Z" --baseline "$T/baseline" --out "$T/comparison"
 python3 bench/report.py "$T/comparison"
 ```
 
-启用 `--baseline` 后，同一数据、级别、操作与模式下的两个版本相邻执行，每对交替前后顺序。`before` 为保存的程序，`local` 为本次构建。每个版本的吞吐分别取中位数，图表用后者除以前者计算倍数。`environment.json` 另存各程序的 SHA-256。
+With `--baseline`, the two builds run back to back for each combination
+of input, level, operation, and mode. The order alternates between pairs.
+The saved executable is `before` and the newly built one is `local`. The
+charts divide the median throughput of `local` by that of `before`.
+The `environment.json` file also records each executable's SHA-256 digest.
 
-## 输入和口径
+## Inputs and settings
 
-1. 使用固定种子 140 生成包含时间戳、服务、请求路径、状态码、耗时、主机和随机 trace ID 的 JSON 行，取同一段日志前 4096 和 1048576 字节。两种长度都允许末行截断。源码样本按文件名排序，拼接 zlib 1.4 根目录的所有 `.c` 文件。随机样本使用同一个生成器继续生成 1 MiB 伪随机字节。
-2. 三方均采用 zlib 封装、默认策略、无预设字典、不做中途 Flush。级别 1、6、9 使用相同的整数参数，各库内部算法可能不同。Go 设为 `GOMAXPROCS=1`、`CGO_ENABLED=0`，C 由 `cc -O3` 编译。没有将 C 加入 Go 的调用链。
-3. 每次压缩写入一个完整输入并结束流。每次解压都读完同一份由原版 C 对应级别生成的压缩流，检查流结束、校验信息和剩余输入。输出容量充足，C 可一次 `inflate(Z_FINISH)` 完成，通常不需要分配额外的滑动窗口。分块读取时其内存开销可能不同。
-4. 进程创建、编译、磁盘读写、数据生成、结果校验和输入输出缓冲区分配都在计时外。Go 用预分配的 `bytes.Buffer` 和 `bytes.Reader`，C 使用预分配的连续缓冲区。每次新建包含初始化与关闭或释放，复用模式计入 Reset 和完成一个流的开销。两种模式都在预热后开始计时。Go 每轮前手动 GC，轮内允许正常 GC。
-5. 批大小按实测耗时翻倍校准，每轮运行到指定的最短时长。吞吐按未压缩字节数乘操作次数，除以墙钟秒数和 1048576，单位 MiB/s。压缩后占比等于压缩字节数除以原始字节数，越小越好。每组校验最终输出，压缩结果由 Python zlib 解码验证，解压结果与原文逐字节比对。
-6. Go 用 `runtime.ReadMemStats` 的 `TotalAlloc` 与 `Mallocs` 差值计算每次操作的平均堆分配，包含运行时可能产生的少量分配。C 通过 `zalloc` 统计申请字节和次数，计时期间使用默认分配器。Go 的堆分配按分配器实际统计，C 记录请求量。两者都不等同于常驻内存。
-7. 每个新进程在首次完整操作后、重复测量前采集一次 `getrusage(RUSAGE_SELF).ru_maxrss`。此值包含运行时、程序本身、已触及的输入输出缓冲和编解码器，重复记录到各样本行。它反映首次操作期间的进程高水位，无法单独归因给算法。Reset 仍需保留首次建立的窗口和工作区。
+- **Synthetic JSON logs.** A pseudorandom generator seeded with 140 creates
+  one JSON object per line. Fields include the timestamp, service, request
+  path, status code, duration, host, and random trace ID. The two inputs
+  are the first 4,096 and 1,048,576 bytes of the same log. Either input
+  can end partway through a line.
+- **zlib source.** The benchmark concatenates all `.c` files in the root
+  of the zlib 1.4 source directory in filename order.
+- **Random bytes.** The same generator continues from its state after
+  producing the logs to generate 1 MiB of pseudorandom bytes.
 
-本测试衡量单线程、内存内、重复处理相同数据的吞吐。实际业务的输入分布、并发、流式分块大小、CPU 调度及温度都可能改变结果。
+All three implementations use the zlib wrapper, default strategy, no preset
+dictionary, and no intermediate flushes. Each receives the same numeric
+levels (1, 6, and 9). The algorithms at a given level can differ between
+libraries. The Go worker uses `GOMAXPROCS=1` and `CGO_ENABLED=0`. The C
+worker runs in its own process and is compiled with `cc -O3`.
+
+## What each operation measures
+
+Each compression writes the entire input and finishes the stream. For
+decompression, every implementation reads the same stream produced by C
+zlib at the selected level. The workers verify the end of the stream and
+its checksum and check for trailing input. The output buffer is large enough
+for C zlib to finish in one `inflate(Z_FINISH)` call. This usually avoids
+allocating a separate sliding window. Reading in chunks can change memory use.
+
+The timed loop excludes process startup, compilation, disk I/O, input
+generation, final output verification, and input and output buffer
+allocation. Go reuses preallocated `bytes.Buffer` and `bytes.Reader` values.
+C uses preallocated contiguous buffers.
+
+- **New** includes initialization and closing or freeing the reader or
+  writer for every operation.
+- **Reset** includes resetting an existing reader or writer and processing
+  a complete stream.
+
+Both modes warm up before timing starts. The Go worker forces a garbage
+collection before each round and allows normal garbage collection during
+the round. Workers calibrate batch size by doubling it based on elapsed
+time, then run each round for at least the specified duration.
+
+## Metrics and validation
+
+- **Throughput** in MiB/s is the uncompressed byte count times the number
+  of operations, divided by elapsed wall-clock seconds and by 1,048,576.
+- **Compressed size** as a percentage of the input is the compressed byte
+  count divided by the original byte count, multiplied by 100. Lower is
+  better. For each configuration, the runner verifies the final compressed
+  stream by decoding it with Python's `zlib` module. For decompression, it
+  compares the output byte for byte with the original input.
+- **Allocations** in Go come from changes in `TotalAlloc` and `Mallocs`
+  reported by `runtime.ReadMemStats`, divided by the operation count.
+  Small runtime allocations can contribute to these totals. The C probe
+  counts bytes and calls requested through `zalloc`. Timed C operations
+  use the default allocator. Go measures heap allocations as recorded by
+  its allocator, and C measures requests. Neither measures resident memory.
+- **Peak RSS** comes from `getrusage(RUSAGE_SELF).ru_maxrss`. Each fresh
+  process records it once after the first complete operation and before
+  repeated measurements. Every sample for that configuration carries the
+  same reading. The high-water mark includes the runtime, executable,
+  touched input and output buffers, and codec state. It cannot isolate the
+  algorithm's memory use. Reset retains the window and workspace allocated
+  during initialization.
+
+These benchmarks measure single-threaded, in-memory throughput on repeated
+input. Data distribution, concurrency, stream chunk sizes, CPU scheduling,
+and temperature can all affect application performance.
